@@ -1,0 +1,179 @@
+// ============================================================================
+//  ORB SIGNAL - MNQ FORWARD TEST
+//
+//  This is an INDICATOR, not a strategy. It does not backtest anything.
+//  Its only job is to show you the levels and shout when a signal triggers,
+//  so the sim phase tests YOUR EXECUTION rather than your hindsight.
+//
+//  IT CANNOT REPAINT.
+//    The opening range is frozen at 10:00 and never recalculated. The trigger
+//    levels are fixed from that moment. When the alert fires, price genuinely
+//    traded through the level - which is exactly when a resting stop order
+//    would have filled.
+//
+//  ALERT SETUP (do this once)
+//    Right-click chart -> Add alert -> Condition: "ORB Signal"
+//    -> choose "Any alert() function call"
+//    -> Trigger: "Once Per Bar"  (NOT "Once Per Bar Close" - that delays you
+//       by up to 5 minutes and you will miss fills)
+//
+//  RULES THIS ENFORCES
+//    - Range 09:30-10:00 New York
+//    - Skip if range < 40 or > 125 points
+//    - Entry 1 tick beyond the range, stop orders only
+//    - Stop at opposite side of range, target 2R
+//    - One trade per day, no re-entry
+//    - Flat 15:55
+//
+//  WHAT IT DELIBERATELY WILL NOT DO
+//    It will not tell you to move a stop, take partials, or re-enter. Those
+//    are not in the tested strategy. If you want to do them, you are trading
+//    something that has not been validated.
+// ============================================================================
+
+//@version=5
+indicator("ORB Signal - MNQ Forward Test", overlay=true, max_lines_count=500, max_labels_count=500, max_boxes_count=500)
+
+// ------------------------------- INPUTS -------------------------------------
+gS = "Session (New York time)"
+rangeSess = input.session("0930-1000", "Opening range", group=gS)
+entrySess = input.session("1000-1545", "Entry window", group=gS)
+flatSess  = input.session("1555-1600", "Force flat", group=gS)
+
+gF = "Day Filter"
+minPts = input.float(40,  "Min range (points)", minval=0, group=gF)
+maxPts = input.float(125, "Max range (points)", minval=1, group=gF)
+
+gT = "Trade"
+buffTicks = input.int(1,     "Entry buffer (ticks beyond range)", minval=0, group=gT)
+targetR   = input.float(2.0, "Target (R multiple)", minval=0.5, group=gT)
+ptValue   = input.float(2.0, "Dollars per point", minval=0.01, group=gT)
+
+gV = "Display"
+showBox   = input.bool(true, "Draw opening range", group=gV)
+showLvls  = input.bool(true, "Draw entry/stop/target lines", group=gV)
+showPanel = input.bool(true, "Show info panel", group=gV)
+
+// -------------------------------- STATE -------------------------------------
+TZ = "America/New_York"
+
+inRange = not na(time(timeframe.period, rangeSess, TZ))
+inEntry = not na(time(timeframe.period, entrySess, TZ))
+inFlat  = not na(time(timeframe.period, flatSess,  TZ))
+
+var float rHigh   = na
+var float rLow    = na
+var bool  rReady  = false
+var bool  fired   = false
+var bool  drawn   = false
+var int   sigDir  = 0
+var float entryPx = na
+var float stopPx  = na
+var float tgtPx   = na
+var bool  flatWarned = false
+
+rangeStart = inRange and not inRange[1]
+rangeEnd   = not inRange and inRange[1]
+
+if rangeStart
+    rHigh   := high
+    rLow    := low
+    rReady  := false
+    fired   := false
+    drawn   := false
+    sigDir  := 0
+    entryPx := na
+    stopPx  := na
+    tgtPx   := na
+    flatWarned := false
+else if inRange
+    rHigh := math.max(rHigh, high)
+    rLow  := math.min(rLow,  low)
+
+rangePts  = rHigh - rLow
+filterOK  = not na(rangePts) and rangePts >= minPts and rangePts <= maxPts
+riskUSD   = rangePts * ptValue
+longTrig  = rHigh + buffTicks * syminfo.mintick
+shortTrig = rLow  - buffTicks * syminfo.mintick
+
+// --------------------- FREEZE RANGE AND ANNOUNCE VERDICT --------------------
+if rangeEnd
+    rReady := true
+    string tail = filterOK ? "TRADE - long " + str.tostring(longTrig, format.mintick) + " / short " + str.tostring(shortTrig, format.mintick) + " / risk $" + str.tostring(riskUSD, "#") : "SKIP - range outside filter"
+    if showBox
+        color bg = filterOK ? color.new(color.blue, 90) : color.new(color.gray, 92)
+        color bd = filterOK ? color.new(color.blue, 40) : color.new(color.gray, 60)
+        box.new(bar_index - 1, rHigh, bar_index + 78, rLow, bgcolor=bg, border_color=bd)
+        string tag = filterOK ? "TRADE  " : "SKIP  "
+        color lc = filterOK ? color.new(color.blue, 20) : color.new(color.gray, 40)
+        label.new(bar_index, rHigh, tag + str.tostring(rangePts, "#.##") + " pts  ($" + str.tostring(riskUSD, "#") + ")", style=label.style_label_down, size=size.small, color=lc, textcolor=color.white)
+    alert("ORB range set: " + str.tostring(rangePts, "#.##") + " pts. " + tail, alert.freq_once_per_bar)
+
+// ------------------------------- SIGNAL -------------------------------------
+armed     = rReady and filterOK and inEntry and not fired
+hitLong   = armed and high >= longTrig
+hitShort  = armed and low  <= shortTrig
+ambiguous = hitLong and hitShort
+
+if ambiguous
+    fired := true
+    label.new(bar_index, high, "AMBIGUOUS - both sides broke. No trade today.", style=label.style_label_down, size=size.small, color=color.new(color.orange, 20), textcolor=color.white)
+    alert("ORB: both sides broke in one bar. No trade today per rules.", alert.freq_once_per_bar)
+else if hitLong
+    fired   := true
+    sigDir  := 1
+    entryPx := longTrig
+    stopPx  := longTrig - rangePts
+    tgtPx   := longTrig + targetR * rangePts
+    alert("ORB LONG  entry " + str.tostring(entryPx, format.mintick) + "  stop " + str.tostring(stopPx, format.mintick) + "  target " + str.tostring(tgtPx, format.mintick) + "  risk $" + str.tostring(riskUSD, "#") + " on 1 MNQ", alert.freq_once_per_bar)
+else if hitShort
+    fired   := true
+    sigDir  := -1
+    entryPx := shortTrig
+    stopPx  := shortTrig + rangePts
+    tgtPx   := shortTrig - targetR * rangePts
+    alert("ORB SHORT  entry " + str.tostring(entryPx, format.mintick) + "  stop " + str.tostring(stopPx, format.mintick) + "  target " + str.tostring(tgtPx, format.mintick) + "  risk $" + str.tostring(riskUSD, "#") + " on 1 MNQ", alert.freq_once_per_bar)
+
+// Draw the levels once, on the signal bar
+if showLvls and fired and not drawn and sigDir != 0 and not na(entryPx)
+    drawn := true
+    line.new(bar_index, entryPx, bar_index + 78, entryPx, color=color.blue,  width=2)
+    line.new(bar_index, stopPx,  bar_index + 78, stopPx,  color=color.red,   width=2)
+    line.new(bar_index, tgtPx,   bar_index + 78, tgtPx,   color=color.green, width=2)
+    string dirTag = sigDir == 1 ? "LONG " : "SHORT "
+    label.new(bar_index, entryPx, dirTag + str.tostring(entryPx, format.mintick), style=label.style_label_up, size=size.small, color=color.new(color.blue, 20), textcolor=color.white)
+
+// Trigger lines while waiting
+waiting = rReady and filterOK and inEntry and not fired
+plot(waiting ? longTrig  : na, "Long trigger",  color=color.new(color.green, 30), style=plot.style_linebr)
+plot(waiting ? shortTrig : na, "Short trigger", color=color.new(color.red,   30), style=plot.style_linebr)
+
+// --------------------------- FLATTEN REMINDER -------------------------------
+if inFlat and not flatWarned and fired and sigDir != 0
+    flatWarned := true
+    alert("ORB: 15:55 - flatten now regardless of position.", alert.freq_once_per_bar)
+
+// ------------------------------ INFO PANEL ----------------------------------
+var table pnl = table.new(position.top_right, 2, 6, border_width=1)
+
+if showPanel and barstate.islast
+    string sState   = rReady ? "range set" : "building"
+    string sRange   = na(rangePts) ? "-" : str.tostring(rangePts, "#.##") + " pts"
+    string sRisk    = na(riskUSD)  ? "-" : "$" + str.tostring(riskUSD, "#")
+    string sVerdict = not rReady ? "-" : (filterOK ? "TRADE" : "SKIP")
+    color  cVerdict = not rReady ? color.new(color.gray, 80) : (filterOK ? color.new(color.green, 60) : color.new(color.gray, 60))
+    string sLong    = na(longTrig)  ? "-" : str.tostring(longTrig, format.mintick)
+    string sShort   = na(shortTrig) ? "-" : str.tostring(shortTrig, format.mintick)
+
+    table.cell(pnl, 0, 0, "ORB", bgcolor=color.new(color.blue, 60), text_color=color.white, text_size=size.small)
+    table.cell(pnl, 1, 0, sState, bgcolor=color.new(color.blue, 60), text_color=color.white, text_size=size.small)
+    table.cell(pnl, 0, 1, "Range", text_size=size.small)
+    table.cell(pnl, 1, 1, sRange, text_size=size.small)
+    table.cell(pnl, 0, 2, "Risk", text_size=size.small)
+    table.cell(pnl, 1, 2, sRisk, text_size=size.small)
+    table.cell(pnl, 0, 3, "Verdict", text_size=size.small)
+    table.cell(pnl, 1, 3, sVerdict, text_size=size.small, bgcolor=cVerdict)
+    table.cell(pnl, 0, 4, "Long", text_size=size.small)
+    table.cell(pnl, 1, 4, sLong, text_size=size.small)
+    table.cell(pnl, 0, 5, "Short", text_size=size.small)
+    table.cell(pnl, 1, 5, sShort, text_size=size.small)
